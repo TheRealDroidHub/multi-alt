@@ -11,7 +11,7 @@ using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Net;
-using System.Net.Sockets;
+using System.Net.NetworkInformation;
 using System.Net.WebSockets;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
@@ -163,7 +163,8 @@ static class Store
 
 static class RobloxApi
 {
-    public static string Http(string url, string cookie)
+    // json: sends (POSTs) this instead of just reading the address.
+    public static string Http(string url, string cookie, string json = null)
     {
         var req = (HttpWebRequest)WebRequest.Create(url);
         req.UserAgent = "MultiAlt/" + Program.Version;
@@ -171,13 +172,20 @@ static class RobloxApi
         if (cookie != null) req.Headers.Add("Cookie", ".ROBLOSECURITY=" + cookie);
         try
         {
+            if (json != null)
+            {
+                var body = Encoding.UTF8.GetBytes(json);
+                req.Method = "POST";
+                req.ContentType = "application/json";
+                using (var s = req.GetRequestStream()) s.Write(body, 0, body.Length);
+            }
             using (var resp = req.GetResponse())
             using (var sr = new StreamReader(resp.GetResponseStream())) return sr.ReadToEnd();
         }
         catch (WebException ex)
         {
-            var r = ex.Response as HttpWebResponse;
-            if (r != null && (int)r.StatusCode == 401) throw new Exception("login expired or invalid - log in again.");
+            using (var r = ex.Response as HttpWebResponse)
+                if (r != null && (int)r.StatusCode == 401) throw new Exception("login expired or invalid - log in again.");
             throw;
         }
     }
@@ -191,19 +199,9 @@ static class RobloxApi
     // Username -> user ID (0 if no such user). Public endpoint, no login sent.
     public static long UserIdFor(string username)
     {
-        var body = Encoding.UTF8.GetBytes(Store.Json.Serialize(new Dictionary<string, object> { { "usernames", new[] { username } }, { "excludeBannedUsers", true } }));
-        var req = (HttpWebRequest)WebRequest.Create("https://users.roblox.com/v1/usernames/users");
-        req.Method = "POST";
-        req.ContentType = "application/json";
-        req.UserAgent = "MultiAlt/" + Program.Version;
-        req.Timeout = 15000;
-        using (var s = req.GetRequestStream()) s.Write(body, 0, body.Length);
-        using (var resp = req.GetResponse())
-        using (var sr = new StreamReader(resp.GetResponseStream()))
-        {
-            var d = Store.Json.Deserialize<Dictionary<string, object>>(sr.ReadToEnd());
-            foreach (var o in (System.Collections.IEnumerable)d["data"]) return Convert.ToInt64(((Dictionary<string, object>)o)["id"]);
-        }
+        var d = Store.Json.Deserialize<Dictionary<string, object>>(Http("https://users.roblox.com/v1/usernames/users", null,
+            Store.Json.Serialize(new Dictionary<string, object> { { "usernames", new[] { username } }, { "excludeBannedUsers", true } })));
+        foreach (var o in (System.Collections.IEnumerable)d["data"]) return Convert.ToInt64(((Dictionary<string, object>)o)["id"]);
         return 0;
     }
 
@@ -248,6 +246,7 @@ static class RobloxApi
             req.ContentType = "application/json";
             req.Accept = "application/json";
             req.UserAgent = "MultiAlt/" + Program.Version;
+            req.Timeout = 15000;
             req.Referer = "https://www.roblox.com/";
             req.Headers.Add("Cookie", ".ROBLOSECURITY=" + cookie);
             if (csrf != "") req.Headers.Add("X-CSRF-TOKEN", csrf);
@@ -264,13 +263,15 @@ static class RobloxApi
             }
             catch (WebException ex)
             {
-                var r = ex.Response as HttpWebResponse;
-                if (r != null && (int)r.StatusCode == 403 && csrf == "" && r.Headers["x-csrf-token"] != null)
+                using (var r = ex.Response as HttpWebResponse)
                 {
-                    csrf = r.Headers["x-csrf-token"]; // first call always 403s to hand out the CSRF token
-                    continue;
+                    if (r != null && (int)r.StatusCode == 403 && csrf == "" && r.Headers["x-csrf-token"] != null)
+                    {
+                        csrf = r.Headers["x-csrf-token"]; // first call always 403s to hand out the CSRF token
+                        continue;
+                    }
+                    if (r != null && (int)r.StatusCode == 401) throw new Exception("login expired - log in to this account again.");
                 }
-                if (r != null && (int)r.StatusCode == 401) throw new Exception("login expired - remove and re-add this account.");
                 throw;
             }
         }
@@ -295,8 +296,8 @@ static class RobloxApi
 // cookie through the browser's local debugging port once the user has signed in. The profile is deleted after.
 static class BrowserLogin
 {
-    // Starts Chrome (or Edge) on its own profile with a local debugging port and returns the browser's control socket URL.
-    static Process Start(string profile, string url, out string wsUrl)
+    // Opens a page in Chrome (or Edge) on its own profile. If a window is open on that profile already, the page opens there.
+    static Process Launch(string profile, string url)
     {
         var exe = new[] {
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Google\Chrome\Application\chrome.exe"),
@@ -306,42 +307,56 @@ static class BrowserLogin
             Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), @"Microsoft\Edge\Application\msedge.exe"),
         }.FirstOrDefault(File.Exists);
         if (exe == null) throw new Exception("Google Chrome or Microsoft Edge is needed for this.");
+        return Program.StartNormal(new ProcessStartInfo(exe, "--user-data-dir=\"" + profile + "\" --remote-debugging-port=0 --no-first-run --no-default-browser-check --new-window " + url));
+    }
 
-        var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        int port = ((IPEndPoint)probe.LocalEndpoint).Port;
-        probe.Stop();
-        var browser = Program.StartNormal(new ProcessStartInfo(exe, "--user-data-dir=\"" + profile + "\" --remote-debugging-port=" + port
-            + " --no-first-run --no-default-browser-check --new-window " + url));
-        wsUrl = null;
-        for (int i = 0; i < 60 && wsUrl == null; i++)
+    const string AddressFile = "DevToolsActivePort";
+
+    // Connects to the browser window that's open on this profile, or null. The browser picks its own port and writes its address
+    // (port + a secret path) into the profile it runs on, so one account's login can never end up in another account's window.
+    static ClientWebSocket Connect(string profile)
+    {
+        var ws = new ClientWebSocket();
+        try
+        {
+            var at = File.ReadAllLines(Path.Combine(profile, AddressFile));
+            int port = int.Parse(at[0]);
+            bool open = IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners().Any(l => l.Port == port); // calling a port that's closed takes 2 s
+            if (open && ws.ConnectAsync(new Uri("ws://127.0.0.1:" + port + at[1]), CancellationToken.None).Wait(5000)) return ws;
+        }
+        catch { } // no window is open on it, or it's still starting
+        ws.Dispose();
+        return null;
+    }
+
+    static ClientWebSocket Start(string profile, string url, out Process browser)
+    {
+        try { File.Delete(Path.Combine(profile, AddressFile)); } catch { } // from a window that's closed now
+        browser = Launch(profile, url);
+        for (int i = 0; i < 60; i++)
         {
             Thread.Sleep(500);
-            try
-            {
-                var m = Regex.Match(RobloxApi.Http("http://127.0.0.1:" + port + "/json/version", null), "\"webSocketDebuggerUrl\"\\s*:\\s*\"([^\"]+)\"");
-                if (m.Success) wsUrl = m.Groups[1].Value;
-            }
-            catch (WebException) { }
+            var ws = Connect(profile);
+            if (ws != null) return ws;
         }
-        if (wsUrl == null) throw new Exception("the browser didn't start (is that account's browser window already open?).");
-        return browser;
+        throw new Exception("the browser didn't start. If this account's browser window is still open, close it and try again.");
     }
 
     // Opens roblox.com logged in as this account, in a browser profile kept just for that account.
     public static void OpenAs(Account a)
     {
-        var profile = Path.Combine(Store.Dir, "browser", a.UserId > 0 ? a.UserId.ToString() : "name_" + Regex.Replace(a.Name ?? "", "[^A-Za-z0-9_]", "_")); // a nickname can't point outside
-        string wsUrl;
-        Start(profile, "about:blank", out wsUrl);
-        using (var ws = new ClientWebSocket())
+        var id = a.UserId > 0 ? a.UserId : RobloxApi.GetUser(a.Cookie).UserId; // never the nickname: two accounts can have the same one
+        var profile = Path.Combine(Store.Dir, "browser", id.ToString());
+        Process browser;
+        var open = Connect(profile);
+        using (var ws = open ?? Start(profile, "about:blank", out browser))
         {
-            ws.ConnectAsync(new Uri(wsUrl), CancellationToken.None).Wait();
             var cookie = new Dictionary<string, object> { { "name", ".ROBLOSECURITY" }, { "value", a.Cookie }, { "domain", ".roblox.com" }, { "path", "/" }, { "secure", true }, { "httpOnly", true } };
             Send(ws, "{\"id\":1,\"method\":\"Storage.setCookies\",\"params\":" + Store.Json.Serialize(new Dictionary<string, object> { { "cookies", new[] { cookie } } }) + "}");
-            Receive(ws, 1);
+            if (Receive(ws, 1).Contains("\"error\"")) throw new Exception("the browser didn't take the login.");
+            if (open != null) { using (Launch(profile, "https://www.roblox.com/home")) return; }
             Send(ws, "{\"id\":2,\"method\":\"Target.getTargets\"}");
-            var blank = Regex.Match(Receive(ws, 2), "\"targetId\":\"(\\w+)\",\"type\":\"page\",\"title\":\"about:blank\"");
+            var blank = Regex.Match(Receive(ws, 2), "\"targetId\":\"(\\w+)\",\"type\":\"page\",\"title\":\"(about:blank)?\",\"url\":\"(about:blank)?\""); // both are empty for the first instant
             Send(ws, "{\"id\":3,\"method\":\"Target.createTarget\",\"params\":{\"url\":\"https://www.roblox.com/home\"}}");
             Receive(ws, 3);
             if (blank.Success) { Send(ws, "{\"id\":4,\"method\":\"Target.closeTarget\",\"params\":{\"targetId\":\"" + blank.Groups[1].Value + "\"}}"); Receive(ws, 4); }
@@ -351,13 +366,11 @@ static class BrowserLogin
     public static string Run()
     {
         var profile = Path.Combine(Path.GetTempPath(), "MultiAltLogin_" + Guid.NewGuid().ToString("N"));
-        string wsUrl;
-        var browser = Start(profile, "https://www.roblox.com/login", out wsUrl);
+        Process browser = null;
         try
         {
-            using (var ws = new ClientWebSocket())
+            using (var ws = Start(profile, "https://www.roblox.com/login", out browser))
             {
-                ws.ConnectAsync(new Uri(wsUrl), CancellationToken.None).Wait();
                 var deadline = DateTime.Now.AddMinutes(10);
                 for (int id = 1; DateTime.Now < deadline; id++)
                 {
@@ -406,7 +419,9 @@ static class BrowserLogin
             WebSocketReceiveResult r;
             do
             {
-                r = ws.ReceiveAsync(new ArraySegment<byte>(buf), CancellationToken.None).Result;
+                var part = ws.ReceiveAsync(new ArraySegment<byte>(buf), CancellationToken.None);
+                if (!part.Wait(30000)) throw new Exception("the browser stopped answering.");
+                r = part.Result;
                 if (r.MessageType == WebSocketMessageType.Close) throw new Exception("the login window was closed.");
                 ms.Write(buf, 0, r.Count);
             } while (!r.EndOfMessage);
@@ -682,6 +697,53 @@ static class RobloxInstall
         }
         return n;
     }
+
+    [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(int access, bool inherit, int pid);
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr h, int infoClass, IntPtr info, int size, out int needed);
+
+    // What a program was started with, or null if Windows won't say. Never show or save it: a client's can hold a launch ticket.
+    static string CommandLine(int pid)
+    {
+        var h = OpenProcess(0x1000 /*QUERY_LIMITED_INFORMATION*/, false, pid);
+        if (h == IntPtr.Zero) return null;
+        var buf = IntPtr.Zero;
+        try
+        {
+            int size;
+            NtQueryInformationProcess(h, 60 /*ProcessCommandLineInformation, Windows 8.1+*/, IntPtr.Zero, 0, out size);
+            if (size <= IntPtr.Size * 2 || size > 1 << 20) return null;
+            buf = Marshal.AllocHGlobal(size);
+            if (NtQueryInformationProcess(h, 60, buf, size, out size) != 0) return null;
+            var text = Marshal.ReadIntPtr(buf, IntPtr.Size); // a UNICODE_STRING: length in bytes, then where the text is
+            return text == IntPtr.Zero ? null : Marshal.PtrToStringUni(text, (ushort)Marshal.ReadInt16(buf) / 2);
+        }
+        finally { Marshal.FreeHGlobal(buf); CloseHandle(h); }
+    }
+
+    public static bool IsTray(int pid) { return IsTrayCommand(CommandLine(pid)); }
+    public static bool IsTrayCommand(string line) { return Regex.IsMatch(line ?? "", "(^|\\s)\"?--launch-to-tray\"?(\\s|$)"); }
+
+    // Roblox keeps a hidden copy of itself next to the clock: it starts with Windows, and again each time you close a client. That copy
+    // holds the lock and takes over the next launch, so accounts replaced each other and got mixed up. One that has a window is in use.
+    public static HashSet<int> TrayCopies()
+    {
+        var pids = MainForm.RobloxPids();
+        var windows = new Dictionary<int, IntPtr>();
+        MainForm.TopWindows(pids, windows);
+        pids.RemoveWhere(p => windows.ContainsKey(p) || !IsTray(p));
+        return pids;
+    }
+
+    public static void CloseTrayCopies()
+    {
+        var copies = TrayCopies();
+        if (copies.Count == 0) return;
+        Thread.Sleep(50);
+        copies.IntersectWith(TrayCopies()); // twice: Multi Alt hides a window for an instant to take it off the taskbar
+        foreach (var pid in copies)
+            try { using (var p = Process.GetProcessById(pid)) { p.Kill(); p.WaitForExit(3000); } }
+            catch { } // gone already, or not ours to close
+    }
 }
 
 // "Mute Roblox": the same per-app mute as the Windows volume mixer (Core Audio). Nothing touches Roblox itself.
@@ -838,6 +900,25 @@ static class Theme
 
 class DBPanel : Panel { public DBPanel() { DoubleBuffered = true; ResizeRedraw = true; } }
 
+// Windows' own list box scrolls a half-visible card into view as the mouse goes down, so the click landed on the card below the
+// one you pressed. It also paints straight onto the screen, which flickers. This one handles the mouse itself and paints in one go.
+class CardList : ListBox
+{
+    public CardList()
+    {
+        SetStyle(ControlStyles.UserMouse | ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+    }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        for (int i = Math.Max(0, TopIndex); i < Items.Count; i++)
+        {
+            var r = GetItemRectangle(i);
+            if (r.Top >= e.ClipRectangle.Bottom) break;
+            if (r.IntersectsWith(e.ClipRectangle)) OnDrawItem(new DrawItemEventArgs(e.Graphics, Font, r, i, DrawItemState.None));
+        }
+    }
+}
+
 class NavItem : Control
 {
     public bool Selected;
@@ -873,6 +954,9 @@ class MainForm : Form
     [DllImport("dwmapi.dll")] static extern int DwmQueryThumbnailSourceSize(IntPtr thumb, out PSIZE size);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+    [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr h, int cmd);
+    const uint NoWait = 0x4000; // SWP_ASYNCWINDOWPOS: a client that's busy loading would freeze Multi Alt until it answers
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr h, uint flags);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
@@ -890,7 +974,7 @@ class MainForm : Form
 
     // Every visible, unowned top-level window of these processes: those are the ones that get taskbar buttons.
     // One EnumWindows pass for all clients; Process.MainWindowHandle would do a full pass per process (slow with hundreds).
-    static List<IntPtr> TopWindows(HashSet<int> pids, Dictionary<int, IntPtr> mainByPid)
+    public static List<IntPtr> TopWindows(HashSet<int> pids, Dictionary<int, IntPtr> mainByPid)
     {
         var found = new List<IntPtr>();
         EnumWindows((h, l) =>
@@ -919,14 +1003,14 @@ class MainForm : Form
     }
 
     [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr h);
-    IntPtr playing; // the client currently shown over Home, if any (UI thread only)
+    volatile IntPtr playing; // the client currently shown over Home, if any (set on the UI thread only)
 
     // Off every monitor but not minimized, so DWM keeps drawing its Home preview; small, so the GPU renders fewer pixels.
     static void Park(IntPtr h)
     {
-        if (IsIconic(h) || IsZoomed(h)) ShowWindow(h, 4); // SW_SHOWNOACTIVATE restores it
+        if (IsIconic(h) || IsZoomed(h)) ShowWindowAsync(h, 4); // SW_SHOWNOACTIVATE restores it
         var vs = SystemInformation.VirtualScreen;
-        SetWindowPos(h, HWND_BOTTOM, vs.Right + 200, vs.Top, 800, 450, 0x0010 /*NOACTIVATE*/);
+        SetWindowPos(h, HWND_BOTTOM, vs.Right + 200, vs.Top, 800, 450, 0x0010 | NoWait);
     }
 
     // Win10+ "Efficiency mode" (EcoQoS): background clients run on low-power CPU scheduling.
@@ -941,6 +1025,7 @@ class MainForm : Form
     protected override void OnActivated(EventArgs e)
     {
         base.OnActivated(e);
+        userWindow = Handle;
         if (playing == IntPtr.Zero) return;
         Park(playing);
         playing = IntPtr.Zero;
@@ -964,13 +1049,19 @@ class MainForm : Form
     readonly HashSet<Account> userClosed = new HashSet<Account>(), rejoinStopped = new HashSet<Account>();
     readonly Dictionary<Account, List<DateTime>> rejoins = new Dictionary<Account, List<DateTime>>();
     readonly long installedRam = (long)new Microsoft.VisualBasic.Devices.ComputerInfo().TotalPhysicalMemory;
-    readonly BlockingCollection<Account> launchQueue = new BlockingCollection<Account>();
+    readonly BlockingCollection<Account> launchQueue = new BlockingCollection<Account>(); // filled by Enqueue only
+    readonly Dictionary<Account, string> pending = new Dictionary<Account, string>(); // "Queued" or "Starting..." (lock itself, before pidAccount)
+    volatile int stops;                        // goes up each time the queue is emptied, so a launch in progress notices
     readonly Dictionary<IntPtr, IntPtr> thumbs = new Dictionary<IntPtr, IntPtr>();
     List<Rectangle> homeCells = new List<Rectangle>();
     List<Client> homeClients = new List<Client>();
     readonly Dictionary<long, Image> avatars = new Dictionary<long, Image>();
     System.Threading.Timer poller;
     int polling;
+    volatile bool pollSoon;                    // PollNow was called: check again when the running check is done
+    volatile IntPtr userWindow;                // the last window you were using that you could see
+    volatile bool afkRound;                    // Anti-AFK is going through the clients: it moves the focus itself
+    string cardStates;                         // what the account cards showed last (UI thread only)
     readonly object updateLock = new object(); // one Roblox update at a time; a launch never starts under one
     int userLaunch;                            // 1 = you pressed Play, Launch all or Join: check for a Roblox update first
     DateTime lastTrim, lastCrashClean;         // Poll thread only
@@ -1233,6 +1324,7 @@ Some places do not allow certain warranties or liability to be excluded or limit
     {
         base.OnShown(e);
         LoadRunning();
+        if (!Program.ClaimLock()) status.Text = "Roblox was already open before Multi Alt, so only one can run. Multi Alt asks to close it when you launch an account.";
         new Thread(LaunchWorker) { IsBackground = true }.Start();
         new Thread(RefreshAccountInfo) { IsBackground = true }.Start();
         new Thread(AntiAfkLoop) { IsBackground = true, Priority = ThreadPriority.BelowNormal }.Start();
@@ -1328,14 +1420,21 @@ Some places do not allow certain warranties or liability to be excluded or limit
         UpdateThumbs();
     }
 
-    void SetStatus(string text)
+    // Runs something on the UI thread, from any thread. Does nothing once the window is gone.
+    void Ui(Action act)
     {
-        if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)(() => status.Text = text));
+        try { if (IsHandleCreated && !IsDisposed) BeginInvoke(act); }
+        catch (InvalidOperationException) { }
     }
+
+    void SetStatus(string text) { Ui(() => status.Text = text); }
 
     static string Title(Account a) { return string.IsNullOrEmpty(a.DisplayName) ? a.Name : a.DisplayName; }
 
-    bool IsRunning(Account a) { lock (pidAccount) return pidAccount.ContainsValue(a); }
+    // One Roblox account can be on two cards (an old entry that was added again). It can only be in one game, so both cards count as one.
+    static bool Same(Account a, Account b) { return a == b || a.UserId > 0 && a.UserId == b.UserId; }
+
+    bool IsRunning(Account a) { return PidOf(a) > 0; }
 
     // ---------------- Home: live previews of every Roblox window ----------------
 
@@ -1345,6 +1444,7 @@ Some places do not allow certain warranties or liability to be excluded or limit
         homeInfo = new Label { Dock = DockStyle.Top, Height = D(30), ForeColor = Theme.Muted, Padding = new Padding(D(24), 0, 0, 0), TextAlign = ContentAlignment.MiddleLeft };
         grid = new DBPanel { Dock = DockStyle.Fill, BackColor = Theme.Bg, Cursor = Cursors.Hand };
         grid.Paint += PaintGrid;
+        grid.MouseDown += (s, e) => pressedTile = TileAt(e.Location);
         grid.MouseClick += GridClick;
         grid.Resize += (s, e) => UpdateThumbs();
         p.Controls.Add(homeInfo);
@@ -1429,11 +1529,17 @@ Some places do not allow certain warranties or liability to be excluded or limit
         }
     }
 
+    int pressedTile; // PID of the client the mouse went down on
+    int TileAt(Point p)
+    {
+        int i = homeCells.FindIndex(r => r.Contains(p));
+        return i < 0 || i >= homeClients.Count ? 0 : homeClients[i].Pid;
+    }
+
     void GridClick(object s, MouseEventArgs e)
     {
-        int i = homeCells.FindIndex(r => r.Contains(e.Location));
-        if (i < 0 || i >= homeClients.Count) return;
-        var c = homeClients[i];
+        var c = homeClients.FirstOrDefault(x => x.Pid == pressedTile);
+        if (c == null || TileAt(e.Location) != pressedTile) return; // a client opened or closed and the tiles moved: don't open a different one
         if (e.Button == MouseButtons.Right)
         {
             var menu = NewPopup();
@@ -1452,27 +1558,43 @@ Some places do not allow certain warranties or liability to be excluded or limit
     void FocusClient(IntPtr h)
     {
         if (playing != IntPtr.Zero && playing != h) Park(playing);
-        playing = h;
-        if (IsIconic(h)) ShowWindow(h, 9); // SW_RESTORE
+        userWindow = playing = h;
+        if (IsIconic(h)) ShowWindowAsync(h, 9); // SW_RESTORE
         var r = grid.RectangleToScreen(grid.ClientRectangle);
-        SetWindowPos(h, HWND_TOP, r.X, r.Y, r.Width, r.Height, 0x0040 /*SHOWWINDOW*/);
+        SetWindowPos(h, HWND_TOP, r.X, r.Y, r.Width, r.Height, 0x0040 /*SHOWWINDOW*/ | NoWait);
         SetForegroundWindow(h);
+        PollNow(); // full speed right away, not in up to 2 s
         status.Text = "Playing in that window. Click anywhere on Multi Alt (like the sidebar) to come back to Home.";
+    }
+
+    // Checks the clients now instead of within 2 s. If a check is already running, another one follows it.
+    void PollNow()
+    {
+        pollSoon = true;
+        try { if (poller != null) poller.Change(0, 2000); } catch (ObjectDisposedException) { } // closing
     }
 
     // Runs every 2s off the UI thread: reads the clients, applies priority and the RAM cap.
     void Poll()
     {
         if (Interlocked.Exchange(ref polling, 1) == 1) return;
+        pollSoon = false;
         Process[] procs = null;
         try
         {
+            List<int> known; // taken before the process list: a client that opens after it isn't on that list, and isn't closed either
+            lock (pidAccount) known = pidAccount.Keys.ToList();
             procs = Process.GetProcessesByName("RobloxPlayerBeta");
+            var fg = GetForegroundWindow();
             uint fgPid;
-            GetWindowThreadProcessId(GetForegroundWindow(), out fgPid);
+            GetWindowThreadProcessId(fg, out fgPid);
             var pids = new HashSet<int>(procs.Select(p => p.Id));
             var mainByPid = new Dictionary<int, IntPtr>();
             var windows = TopWindows(pids, mainByPid);
+            pids.RemoveWhere(id => !mainByPid.ContainsKey(id) && RobloxInstall.IsTray(id)); // Roblox's hidden copy isn't a client
+            bool hidden; // a client you can't see has the keyboard: a brand-new one, or one parked off-screen
+            lock (tamed) hidden = fg != playing && pids.Contains((int)fgPid) && (windows.Contains(fg) && !tamed.Contains(fg) || MonitorFromWindow(fg, 0 /*null when it's on no screen*/) == IntPtr.Zero);
+            if (!hidden && fg != IntPtr.Zero) userWindow = fg;
             var list = new List<Client>();
             long total = 0;
             double cpuTotal = 0;
@@ -1481,6 +1603,7 @@ Some places do not allow certain warranties or liability to be excluded or limit
             var cpuNow = new Dictionary<int, TimeSpan>();
             foreach (var p in procs)
             {
+                if (!pids.Contains(p.Id)) continue;
                 try
                 {
                     IntPtr hwnd;
@@ -1515,12 +1638,18 @@ Some places do not allow certain warranties or liability to be excluded or limit
 
             var died = new List<Account>();
             lock (pidAccount)
-                foreach (var dead in pidAccount.Keys.Where(k => !pids.Contains(k)).ToList()) { died.Add(pidAccount[dead]); pidAccount.Remove(dead); }
+                foreach (var dead in known.Where(k => !pids.Contains(k) && pidAccount.ContainsKey(k))) { died.Add(pidAccount[dead]); pidAccount.Remove(dead); }
             if (died.Count > 0) SaveRunning();
             if (died.Count > 0 && IsHandleCreated && !IsDisposed) BeginInvoke((Action)(() => ClientsDied(died)));
 
+            clients = list;
+            Interlocked.Exchange(ref robloxRam, total);
+            if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)RefreshUi); // before the part below, which waits for a client that's busy loading
+            // What you type must not land in a client you can't see: the keyboard goes back to the window you were using.
+            var front = GetForegroundWindow();
+            if (hidden && !afkRound && (front == fg || front == IntPtr.Zero) && IsWindowVisible(userWindow) && !IsIconic(userWindow)) Focus(userWindow);
+
             // New Roblox windows: take them off the taskbar and park them off-screen; they live in Home.
-            bool fresh = false;
             lock (tamed)
             {
                 tamed.IntersectWith(windows);
@@ -1529,14 +1658,9 @@ Some places do not allow certain warranties or liability to be excluded or limit
                     SetTaskbarHidden(h, true);
                     Park(h);
                     tamed.Add(h);
-                    fresh = true;
+                    pollSoon = true; // its size changed: draw its preview again now, not in 2 s
                 }
             }
-            if (fresh && IsHandleCreated && !IsDisposed)
-                BeginInvoke((Action)(() => { if (playing == IntPtr.Zero && Visible && WindowState != FormWindowState.Minimized) Activate(); })); // don't yank you out of a game
-            clients = list;
-            Interlocked.Exchange(ref robloxRam, total);
-            if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)RefreshUi);
             if (now >= nextAvatars) { nextAvatars = now.AddHours(8); new Thread(RefreshAccountInfo) { IsBackground = true }.Start(); } // profile pictures change
         }
         catch { }
@@ -1544,6 +1668,7 @@ Some places do not allow certain warranties or liability to be excluded or limit
         {
             if (procs != null) foreach (var p in procs) p.Dispose();
             polling = 0;
+            if (pollSoon) PollNow();
         }
     }
 
@@ -1556,7 +1681,16 @@ Some places do not allow certain warranties or liability to be excluded or limit
         memText.Text = "Roblox is using " + Gb(Interlocked.Read(ref robloxRam)) + " GB across " + clients.Count + " clients  •  limit "
             + Gb(limit) + " GB" + (settings.RamCapGb > 0 ? " (your cap)" : " (all installed RAM)");
         memBar.Invalidate();
-        if (page == 1) list.Invalidate();
+        RefreshCards();
+    }
+
+    // Redraws the cards when an account's state or PID changed. Drawing them again every 2 s made the page flicker.
+    void RefreshCards()
+    {
+        var now = string.Join("|", accounts.Select(a => StateOf(a) + PidOf(a)));
+        if (now == cardStates) return;
+        cardStates = now;
+        list.Invalidate();
     }
 
     // ---------------- Accounts ----------------
@@ -1589,18 +1723,20 @@ Some places do not allow certain warranties or liability to be excluded or limit
         fh.Margin = new Padding(D(6), D(9), 0, 0);
         bar.Controls.AddRange(new Control[] { lf, followBox, join, fh });
 
-        list = new ListBox { Dock = DockStyle.Fill, DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = Math.Min(255, D(84)), BackColor = Theme.Bg, BorderStyle = BorderStyle.None, IntegralHeight = false };
+        list = new CardList { Dock = DockStyle.Fill, DrawMode = DrawMode.OwnerDrawFixed, ItemHeight = Math.Min(255, D(84)), BackColor = Theme.Bg, BorderStyle = BorderStyle.None, IntegralHeight = false };
         list.DrawItem += DrawAccount;
         list.MouseClick += AccountClick;
         list.MouseDown += (s, e) =>
         {
-            int i = list.IndexFromPoint(e.Location);
-            if (e.Button != MouseButtons.Left || i < 0 || i >= accounts.Count || OnCardButton(i, e.Location)) return;
-            dragFrom = i;
+            if (e.Button != MouseButtons.Left) return;
+            pressedCard = CardAt(e.Location);
+            dragFrom = pressedCard != null && pressedCard.Item2 == "" ? accounts.IndexOf(pressedCard.Item1) : -1;
+            dropAt = -1;
             dragStart = e.Location;
         };
         list.MouseMove += (s, e) =>
         {
+            if (e.Button != MouseButtons.Left && dropAt >= 0) { dragFrom = dropAt = -1; list.Cursor = Cursors.Default; list.Invalidate(); } // the drag was cut short, say by a Roblox window opening
             if (dragFrom < 0 || e.Button != MouseButtons.Left) return;
             if (dropAt < 0 && Math.Abs(e.Y - dragStart.Y) < SystemInformation.DragSize.Height * 2) return; // not a drag yet, just a click
             int i = list.IndexFromPoint(e.Location), at;
@@ -1633,8 +1769,8 @@ Some places do not allow certain warranties or liability to be excluded or limit
         var tip = new ToolTip();
         list.MouseMove += (s, e) =>
         {
-            int i = list.IndexFromPoint(e.Location);
-            int over = i >= 0 && i < accounts.Count && CopyRect(CardRect(list.GetItemRectangle(i)), accounts[i]).Contains(e.Location) ? i : -1;
+            var hit = CardAt(e.Location);
+            int over = hit != null && hit.Item2 == "copy" ? accounts.IndexOf(hit.Item1) : -1;
             if (over == hoverCopy) return;
             if (hoverCopy >= 0 && hoverCopy < accounts.Count) list.Invalidate(list.GetItemRectangle(hoverCopy));
             hoverCopy = over;
@@ -1651,8 +1787,10 @@ Some places do not allow certain warranties or liability to be excluded or limit
     void RefreshList()
     {
         list.BeginUpdate();
+        int top = list.TopIndex; // stay scrolled where you were
         list.Items.Clear();
         foreach (var a in accounts) list.Items.Add(a);
+        if (accounts.Count > 0) list.TopIndex = Math.Max(0, Math.Min(top, accounts.Count - 1));
         list.EndUpdate();
         nav[1].Count = accounts.Count.ToString();
         nav[1].Invalidate();
@@ -1661,11 +1799,18 @@ Some places do not allow certain warranties or liability to be excluded or limit
     int hoverCopy = -1, dragFrom = -1, dropAt = -1;
     Point dragStart;
     bool justDragged;
+    Tuple<Account, string> pressedCard; // what the mouse went down on
+    readonly HashSet<Account> opening = new HashSet<Account>(); // its browser window is on the way (UI thread only)
 
-    bool OnCardButton(int i, Point p)
+    // The account whose card is at this point, and which button of it ("" = none of them). Null = no card there.
+    Tuple<Account, string> CardAt(Point p)
     {
+        int i = list.IndexFromPoint(p); // the nearest card, so check that it's really there
+        if (i < 0 || i >= accounts.Count || !list.GetItemRectangle(i).Contains(p)) return null;
+        var a = accounts[i];
         var card = CardRect(list.GetItemRectangle(i));
-        return CheckRect(card).Contains(p) || CopyRect(card, accounts[i]).Contains(p) || BrowserRect(card).Contains(p) || PlayRect(card).Contains(p) || XRect(card).Contains(p);
+        return Tuple.Create(a, CheckRect(card).Contains(p) ? "tick" : CopyRect(card, a).Contains(p) ? "copy" : BrowserRect(card).Contains(p) ? "browser"
+            : PlayRect(card).Contains(p) ? "play" : XRect(card).Contains(p) ? "remove" : "");
     }
     CheckBox afkBox;
     Rectangle CardRect(Rectangle item) { return new Rectangle(item.X + D(18), item.Y + D(6), item.Width - D(36), item.Height - D(12)); }
@@ -1694,7 +1839,8 @@ Some places do not allow certain warranties or liability to be excluded or limit
             if (img != null) { g.SetClip(circle); g.DrawImage(img, av); g.ResetClip(); }
             else using (var b = new SolidBrush(Theme.Card2)) g.FillPath(b, circle);
         }
-        bool running = IsRunning(a);
+        var state = StateOf(a);
+        bool running = state == "Running";
         if (running) using (var b = new SolidBrush(Theme.Green)) g.FillEllipse(b, av.Right - D(14), av.Bottom - D(14), D(14), D(14));
 
         int tx = av.Right + D(16);
@@ -1708,8 +1854,8 @@ Some places do not allow certain warranties or liability to be excluded or limit
         Theme.FillRound(g, Theme.Card2, web, D(8));
         TextRenderer.DrawText(g, "Open in browser", fBtn, web, Theme.Fg, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         var play = PlayRect(card);
-        Theme.FillRound(g, running ? Theme.Card2 : Theme.Gold, play, D(8));
-        TextRenderer.DrawText(g, running ? "Running" : "▶  Play", fBtn, play, running ? Theme.Green : Theme.Bg, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+        Theme.FillRound(g, state != null ? Theme.Card2 : Theme.Gold, play, D(8));
+        TextRenderer.DrawText(g, state ?? "▶  Play", fBtn, play, running ? Theme.Green : state != null ? Theme.Gold : Theme.Bg, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
         var x = XRect(card);
         Theme.FillRound(g, Theme.Card2, x, D(8));
         TextRenderer.DrawText(g, "✕", fBtn, x, Theme.Red, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
@@ -1752,23 +1898,24 @@ Some places do not allow certain warranties or liability to be excluded or limit
 
     void AccountClick(object s, MouseEventArgs e)
     {
-        int i = list.IndexFromPoint(e.Location);
-        if (justDragged || dropAt >= 0 || i < 0 || i >= accounts.Count) return;
-        var card = CardRect(list.GetItemRectangle(i));
-        var a = accounts[i];
-        if (CheckRect(card).Contains(e.Location))
+        var hit = CardAt(e.Location);
+        if (justDragged || dropAt >= 0 || hit == null || !hit.Equals(pressedCard)) return; // only the button you pressed, of the account you pressed it on
+        var a = hit.Item1;
+        var row = list.GetItemRectangle(accounts.IndexOf(a));
+        if (hit.Item2 == "tick")
         {
             a.Skip = !a.Skip;
             Store.Save(accounts);
-            list.Invalidate(list.GetItemRectangle(i));
+            list.Invalidate(row);
             status.Text = Title(a) + (a.Skip ? " is left out of Launch all and Follow/Join. Its Play button still works." : " is included in Launch all and Follow/Join.");
         }
-        else if (CopyRect(card, a).Contains(e.Location)) CopyMenu(a, new Point(CopyRect(card, a).X, CopyRect(card, a).Bottom));
-        else if (XRect(card).Contains(e.Location))
+        else if (hit.Item2 == "copy") CopyMenu(a, new Point(CopyRect(CardRect(row), a).X, CopyRect(CardRect(row), a).Bottom));
+        else if (hit.Item2 == "remove")
         {
             if (MessageBox.Show(this, "Remove " + Title(a) + "?\nYou'll need to log in again to add it back. Its Open in browser window's login is deleted too.",
                                 "Multi Alt", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             accounts.Remove(a);
+            lock (pending) pending.Remove(a); // it was waiting to launch: don't
             Store.Save(accounts);
             if (a.UserId > 0 && !accounts.Any(x => x.UserId == a.UserId)) // its picture and its browser profile (a login) go too
             {
@@ -1778,14 +1925,15 @@ Some places do not allow certain warranties or liability to be excluded or limit
             }
             RefreshList();
         }
-        else if (PlayRect(card).Contains(e.Location)) QueueLaunch(new List<Account> { a });
-        else if (BrowserRect(card).Contains(e.Location))
+        else if (hit.Item2 == "play") QueueLaunch(new List<Account> { a });
+        else if (hit.Item2 == "browser" && opening.Add(a))
         {
-            status.Text = "Opening " + Title(a) + " in Chrome...";
+            status.Text = "Opening " + Title(a) + " in its own browser window...";
             new Thread(() =>
             {
                 try { BrowserLogin.OpenAs(a); SetStatus("Opened " + Title(a) + " in its own browser window."); }
                 catch (Exception ex) { SetStatus(Title(a) + " browser: " + (ex is AggregateException ? ex.InnerException.Message : ex.Message)); }
+                Ui(() => opening.Remove(a));
             }) { IsBackground = true }.Start();
         }
     }
@@ -1832,8 +1980,15 @@ Some places do not allow certain warranties or liability to be excluded or limit
                 try { RobloxApi.FetchAvatars(new[] { u.UserId }); } catch { } // no avatar is not fatal
                 BeginInvoke((Action)(() =>
                 {
-                    var existing = accounts.FirstOrDefault(x => x.UserId == u.UserId);
-                    if (existing != null) existing.Cookie = cookie; // re-login refreshes the cookie instead of duplicating
+                    var existing = accounts.FirstOrDefault(x => x.UserId == u.UserId)
+                                ?? accounts.FirstOrDefault(x => x.UserId == 0 && string.Equals(x.Name, u.Username, StringComparison.OrdinalIgnoreCase)); // added before Multi Alt knew its ID
+                    if (existing != null) // re-login refreshes the entry instead of duplicating it
+                    {
+                        existing.Cookie = cookie;
+                        existing.UserId = u.UserId;
+                        existing.Username = u.Username;
+                        existing.DisplayName = u.DisplayName;
+                    }
                     else { u.Name = nick == "" ? u.Username : nick; u.Cookie = cookie; accounts.Add(u); }
                     Store.Save(accounts);
                     ForgetAvatar(u.UserId, false); // just downloaded: show the new one
@@ -1865,8 +2020,8 @@ Some places do not allow certain warranties or liability to be excluded or limit
             }
             var now = DateTime.UtcNow;
             var ids = new HashSet<long>(snap.Where(x => x.UserId > 0).Select(x => x.UserId));
-            // a removed account's leftovers, untouched for an hour (so one being added right now is kept)
-            Func<string, DateTime, bool> leftover = (name, written) => { long id; return long.TryParse(name, out id) && !ids.Contains(id) && now - written > TimeSpan.FromHours(1); };
+            // a removed account's leftovers, untouched for an hour (so one being added right now is kept). Up to v1.2 a browser profile could be named after a nickname
+            Func<string, DateTime, bool> leftover = (name, written) => { long id; return (long.TryParse(name, out id) ? !ids.Contains(id) : name.StartsWith("name_")) && now - written > TimeSpan.FromHours(1); };
             if (Directory.Exists(Store.AvatarDir))
                 foreach (var f in Directory.GetFiles(Store.AvatarDir, "*.png"))
                     if (leftover(Path.GetFileNameWithoutExtension(f), File.GetLastWriteTimeUtc(f))) try { File.Delete(f); } catch { }
@@ -1892,18 +2047,41 @@ Some places do not allow certain warranties or liability to be excluded or limit
     // target: null = the Game link box, else a PlaceLauncher request (used by Follow/Join). Pressing Play resets auto-rejoin for that account.
     void QueueLaunch(List<Account> chosen, string target = null)
     {
+        var live = RobloxPids(); // a client you closed a moment ago stays on the list until the next check: it isn't running
+        lock (pidAccount)
+            foreach (var pid in pidAccount.Where(p => !live.Contains(p.Key) && chosen.Any(a => Same(a, p.Value))).Select(p => p.Key).ToList()) pidAccount.Remove(pid);
         if (chosen.Any(a => !IsRunning(a))) Interlocked.Exchange(ref userLaunch, 1); // set before queueing, so the worker sees it
         int n = 0;
         foreach (var a in chosen)
         {
             rejoinStopped.Remove(a);
             rejoins.Remove(a);
+            userClosed.Remove(a);
             if (IsRunning(a)) continue;
             lock (targetFor) targetFor[a] = target;
-            launchQueue.Add(a);
-            n++;
+            if (Enqueue(a)) n++;
         }
-        status.Text = n == 0 ? "Already running." : "Queued " + n + " account(s) to launch.";
+        status.Text = ((n == 0 ? "" : "Queued " + n + " account(s) to launch. ") + (n == chosen.Count ? "" : (chosen.Count - n) + " already running or queued.")).Trim();
+    }
+
+    // The only way into the launch queue. False = this account is already queued, starting or running, so it's never launched twice.
+    bool Enqueue(Account a)
+    {
+        lock (pending)
+        {
+            if (pending.Keys.Any(x => Same(x, a)) || IsRunning(a)) return false;
+            pending[a] = "Queued";
+            launchQueue.Add(a);
+        }
+        RefreshCards();
+        return true;
+    }
+
+    // "Queued", "Starting...", "Running", or null when the account isn't open.
+    string StateOf(Account a)
+    {
+        lock (pending) foreach (var p in pending) if (Same(p.Key, a)) return p.Value;
+        return IsRunning(a) ? "Running" : null;
     }
 
     void FollowJoin(string who)
@@ -1935,12 +2113,12 @@ Some places do not allow certain warranties or liability to be excluded or limit
     {
         foreach (var a in died)
         {
-            if (userClosed.Remove(a) || !settings.AutoRejoin || !accounts.Contains(a) || rejoinStopped.Contains(a)) continue;
+            if (userClosed.Remove(a) || !settings.AutoRejoin || !accounts.Contains(a) || rejoinStopped.Contains(a) || StateOf(a) != null) continue;
             List<DateTime> h;
             if (!rejoins.TryGetValue(a, out h)) rejoins[a] = h = new List<DateTime>();
             if (Program.AllowRejoin(h, DateTime.UtcNow))
             {
-                launchQueue.Add(a); // same place it went last time
+                Enqueue(a); // same place it went last time
                 status.Text = "Auto-rejoin: " + Title(a) + " closed, relaunching (" + h.Count + " of 2 in 8 min).";
             }
             else
@@ -1951,7 +2129,18 @@ Some places do not allow certain warranties or liability to be excluded or limit
         }
     }
 
-    void StopLaunching() { Account x; while (launchQueue.TryTake(out x)) { } }
+    // Empties the queue. An account that's already starting still opens.
+    void StopLaunching()
+    {
+        lock (pending)
+        {
+            stops++;
+            Account x;
+            while (launchQueue.TryTake(out x)) { }
+            foreach (var a in pending.Where(p => p.Value == "Queued").Select(p => p.Key).ToList()) pending.Remove(a);
+        }
+        Ui(RefreshCards);
+    }
 
     // ---------------- Anti-AFK: a real Space key press, the same as you tapping it. No injection, no memory access. ----------------
 
@@ -1961,11 +2150,18 @@ Some places do not allow certain warranties or liability to be excluded or limit
     [StructLayout(LayoutKind.Sequential)] struct LastInput { public uint Size, Time; }
     [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LastInput li);
 
-    static uint IdleMs()
+    static uint LastInputAt()
     {
         var li = new LastInput { Size = 8 };
-        return GetLastInputInfo(ref li) ? (uint)Environment.TickCount - li.Time : 0;
+        return GetLastInputInfo(ref li) ? li.Time : (uint)Environment.TickCount;
     }
+    static uint IdleMs() { return (uint)Environment.TickCount - LastInputAt(); }
+
+    // Holding a key or mouse button still counts as playing, though Windows stops reporting it as input after a moment. Taking the
+    // focus away then would leave that client thinking the key is still down, and its character would keep walking.
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+    static readonly int[] gameKeys = { 1, 2, 4, 0x10, 0x11, 0x20, 0x25, 0x26, 0x27, 0x28, 0x41, 0x44, 0x53, 0x57 }; // mouse buttons, Shift, Ctrl, Space, arrows, A, D, S, W
+    static bool Playing() { return IdleMs() < 3000 || gameKeys.Any(k => GetAsyncKeyState(k) < 0); }
 
     // Windows only lets the foreground app hand focus away; sharing its input queue for a moment makes the switch allowed.
     static bool Focus(IntPtr h)
@@ -1984,20 +2180,37 @@ Some places do not allow certain warranties or liability to be excluded or limit
         {
             Thread.Sleep(30000);
             // Roblox kicks after 20 idle minutes; wait until you've stopped typing/clicking for 3s so we never interrupt you.
-            if (!settings.AntiAfkEnabled || clients.Count == 0 || DateTime.UtcNow - last < TimeSpan.FromMinutes(15) || IdleMs() < 3000) continue;
-            last = DateTime.UtcNow;
+            if (!settings.AntiAfkEnabled || clients.Count == 0 || DateTime.UtcNow - last < TimeSpan.FromMinutes(15) || Playing()) continue;
+            bool away = IdleMs() > 240000; // you left: the window in front needs its key press too. 4 min, or it could be 20 before its next turn
             var back = GetForegroundWindow();
+            uint input = LastInputAt();
+            int kept = 0;
+            afkRound = true;
             foreach (var c in clients)
             {
-                if (c.Hwnd == IntPtr.Zero || c.Hwnd == back) continue; // the one you're playing is already active
+                if (LastInputAt() != input) // you're using the PC again: what you type must not land in a client, so wait for your next pause
+                {
+                    if (back != IntPtr.Zero) Focus(back);
+                    afkRound = away = false;
+                    while (Playing()) Thread.Sleep(500);
+                    afkRound = true;
+                    back = GetForegroundWindow();
+                    input = LastInputAt();
+                }
+                if (c.Hwnd == IntPtr.Zero || c.Hwnd == back && !away) continue; // the one you're playing is already active
                 if (!Focus(c.Hwnd)) continue;                           // never press a key into the wrong window
                 keybd_event(0x20, 0x39, 0, UIntPtr.Zero);               // Space down
                 Thread.Sleep(40);
                 keybd_event(0x20, 0x39, 2, UIntPtr.Zero);               // Space up
                 Thread.Sleep(40);
+                input = LastInputAt();                                  // our own key counts as input too
+                kept++;
             }
             if (back != IntPtr.Zero) Focus(back);
-            SetStatus("Anti-AFK: kept " + clients.Count + " client(s) awake at " + DateTime.Now.ToShortTimeString() + ".");
+            afkRound = false;
+            if (kept == 0) continue; // no client could be reached (the PC is locked, say): try again in 30 s
+            last = DateTime.UtcNow;
+            SetStatus("Anti-AFK: kept " + kept + " client(s) awake at " + DateTime.Now.ToShortTimeString() + ".");
         }
     }
 
@@ -2036,7 +2249,7 @@ Some places do not allow certain warranties or liability to be excluded or limit
 
     int PidOf(Account a)
     {
-        lock (pidAccount) foreach (var kv in pidAccount) if (kv.Value == a) return kv.Key;
+        lock (pidAccount) foreach (var kv in pidAccount) if (Same(kv.Value, a)) return kv.Key;
         return 0;
     }
 
@@ -2105,7 +2318,7 @@ Some places do not allow certain warranties or liability to be excluded or limit
         }
     }
 
-    static HashSet<int> RobloxPids()
+    public static HashSet<int> RobloxPids()
     {
         var ps = Process.GetProcessesByName("RobloxPlayerBeta");
         var ids = new HashSet<int>(ps.Select(p => p.Id));
@@ -2113,29 +2326,20 @@ Some places do not allow certain warranties or liability to be excluded or limit
         return ids;
     }
 
-    // Only checks the brand-new processes for a window, so polling stays cheap with hundreds of clients running.
-    static int NewWindowPid(HashSet<int> skip)
-    {
-        foreach (var id in RobloxPids().Where(i => !skip.Contains(i)))
-            try { using (var p = Process.GetProcessById(id)) if (p.MainWindowHandle != IntPtr.Zero) return id; } catch { }
-        return 0;
-    }
-
     // Starts the live Roblox client straight from its folder, so an old client never runs Roblox's updater (the blue screen
     // that closes running alts). Uses the roblox-player: link instead when another launcher (Bloxstrap...) owns those links,
-    // the live version isn't installed yet, or the start fails. False = used the link.
-    static bool StartClient(string uri)
+    // the live version isn't installed yet, or the start fails. Null when Windows gave the link to a program that was already open.
+    static Process StartClient(string uri)
     {
         var handler = RobloxInstall.HandlerExe("roblox-player");
         if (handler == null || RobloxInstall.VersionOf(handler) != null)
         {
             var exe = RobloxInstall.ClientExe(RobloxInstall.LiveVersion(false));
             if (exe != null && RobloxInstall.SafeArg(uri))
-                try { using (Program.StartNormal(new ProcessStartInfo(exe, uri) { WorkingDirectory = Path.GetDirectoryName(exe) })) { } return true; }
+                try { return Program.StartNormal(new ProcessStartInfo(exe, uri) { WorkingDirectory = Path.GetDirectoryName(exe) }); }
                 catch { }
         }
-        using (Program.StartNormal(new ProcessStartInfo(uri))) { }
-        return false;
+        return Program.StartNormal(new ProcessStartInfo(uri));
     }
 
     // "Keep Roblox updated" (off by default), on a background thread at startup and before Play, Launch all and Join.
@@ -2158,6 +2362,7 @@ Some places do not allow certain warranties or liability to be excluded or limit
                 if (RobloxInstall.ClientExe(live) != null) { var msg = RemoveOldVersions(live); if (msg != null) SetStatus(msg); return; } // up to date
                 if (settings.LastRobloxUpdateVersion == live) return; // already ran the installer for this version: never twice
                 if (Program.Elevated()) { SetStatus(Program.AdminWarning + " Roblox update skipped."); return; }
+                RobloxInstall.CloseTrayCopies(); // the hidden Roblox next to the clock doesn't count as open
                 if (settings.CleanCrashHandlers) try { if (RobloxInstall.CleanCrashHandlers() > 0) Thread.Sleep(1500); } catch { } // let them close
                 var open = RobloxInstall.Running();
                 if (open == null) { Thread.Sleep(1000); open = RobloxInstall.Running(); }
@@ -2210,6 +2415,7 @@ Some places do not allow certain warranties or liability to be excluded or limit
         var old = RobloxInstall.PickOld(RobloxInstall.Scan(), new[] { live, link, RobloxInstall.VersionOf(RobloxInstall.HandlerExe("roblox")),
                                                                       RobloxInstall.VersionOf(RobloxInstall.UninstallerExe()) });
         if (old.Count == 0) return null;
+        RobloxInstall.CloseTrayCopies();
         if (RobloxInstall.Running() != null) return "Old Roblox versions will be removed when no Roblox program is open.";
         int n = 0;
         foreach (var name in old)
@@ -2218,58 +2424,132 @@ Some places do not allow certain warranties or liability to be excluded or limit
         return "Removed " + n + " old Roblox version(s)." + (n < old.Count ? " " + (old.Count - n) + " in use, kept for next time." : "");
     }
 
-    // One background worker launches the queue in order, so clicking Play on many accounts never floods Roblox.
+    // One background worker launches the queue in order, so clicking Play on many accounts never floods Roblox. An account that
+    // fails gets one more try after the others, and the ones that still fail are named at the end.
     void LaunchWorker()
     {
+        var retried = new HashSet<Account>();
+        var failed = new List<string>();
         foreach (var a in launchQueue.GetConsumingEnumerable())
         {
-            try
+            int stop;
+            lock (pending)
             {
-                if (Interlocked.Exchange(ref userLaunch, 0) == 1) EnsureRobloxUpdated(); // you pressed Play, Launch all or Join
-                if (IsRunning(a)) continue;
-                long cap = settings.RamCapGb * GB;
-                if (cap > 0 && Interlocked.Read(ref robloxRam) + GB > cap)
-                {
-                    StopLaunching();
-                    SetStatus("RAM cap of " + settings.RamCapGb + " GB reached - stopped launching. Raise it in Performance.");
-                    continue;
-                }
-                string target;
-                lock (targetFor) targetFor.TryGetValue(a, out target);
-                var query = target ?? Program.ParseTarget(settings.PlaceId);
-                if (query == null)
-                {
-                    StopLaunching();
-                    SetStatus(Regex.IsMatch(settings.PlaceId, "share\\?code=", RegexOptions.IgnoreCase)
-                        ? "roblox.com/share links aren't supported: open it in a browser and paste the address it turns into (with privateServerLinkCode)."
-                        : "Game link box: paste a game link, its place ID, or a private server link.");
-                    continue;
-                }
-
-                HashSet<int> before;
-                lock (updateLock) // waits out a Roblox update, and keeps one from starting under this launch
-                {
-                    if (RobloxInstall.IsOpen("RobloxPlayerInstaller")) { SetStatus("Waiting for Roblox to finish updating..."); RobloxInstall.WaitForInstaller(TimeSpan.FromMinutes(3), null); }
-                    if (settings.FpsCap > 0) FpsTweak.Apply(settings.FpsCap); // a Roblox update makes a new folder without it
-                    SetStatus("Launching " + Title(a) + "  (" + launchQueue.Count + " more queued)...");
-                    var uri = RobloxApi.BuildUri(RobloxApi.GetTicket(a.Cookie), query); // ticket after the waits, so it's fresh
-                    before = RobloxPids();
-                    StartClient(uri);
-                }
-                // Roblox first runs a short-lived launcher process, so wait (up to 60s) for a new one that has a game window.
-                for (int t = 0; t < 120; t++)
-                {
-                    Thread.Sleep(500);
-                    HashSet<int> skip;
-                    lock (pidAccount) skip = new HashSet<int>(before.Concat(pidAccount.Keys));
-                    int fresh = NewWindowPid(skip);
-                    if (fresh != 0) { lock (pidAccount) pidAccount[fresh] = a; SaveRunning(); break; }
-                }
-                Thread.Sleep(Math.Max(0, settings.LaunchDelaySec) * 1000);
-                if (launchQueue.Count == 0) SetStatus("All launches done.");
+                if (!pending.ContainsKey(a)) { if (launchQueue.Count == 0) { retried.Clear(); failed.Clear(); } continue; } // stopped or removed while it waited
+                pending[a] = "Starting...";
+                stop = stops;
             }
-            catch (Exception ex) { SetStatus(Title(a) + ": " + ex.Message); }
+            Ui(RefreshCards);
+            string error;
+            try { error = LaunchOne(a, stop); }
+            catch (Exception ex) { error = ex.Message; }
+            bool again;
+            lock (pending)
+            {
+                again = error != null && stop == stops && pending.ContainsKey(a) && retried.Add(a);
+                if (again) { pending[a] = "Queued"; launchQueue.Add(a); }
+                else pending.Remove(a);
+            }
+            Ui(RefreshCards);
+            if (error != null && stop == stops)
+            {
+                SetStatus("Couldn't launch " + Title(a) + ": " + error + (again ? " Trying it once more after the others." : ""));
+                if (!again) failed.Add(Title(a) + " (" + error.TrimEnd('.') + ")");
+            }
+            Thread.Sleep(Math.Max(again ? 5 : 0, settings.LaunchDelaySec) * 1000); // after a failure too: Roblox blocks fast bursts
+            if (stop == stops && launchQueue.Count > 0) continue;
+            if (stop == stops) SetStatus(failed.Count == 0 ? "All launches done." : "Done, but couldn't launch: " + string.Join(", ", failed) + ".");
+            retried.Clear();
+            failed.Clear();
         }
+    }
+
+    string StopWith(string why) { StopLaunching(); SetStatus(why); return null; }
+
+    // Starts one account and waits for its window. Null = it's open (or launching was stopped), else what went wrong.
+    string LaunchOne(Account a, int stop)
+    {
+        bool asked = Interlocked.Exchange(ref userLaunch, 0) == 1; // you pressed Play, Launch all or Join
+        if (asked) EnsureRobloxUpdated();
+        if (IsRunning(a)) return null;
+        long cap = settings.RamCapGb * GB;
+        if (cap > 0 && Interlocked.Read(ref robloxRam) + GB > cap)
+            return StopWith("RAM cap of " + settings.RamCapGb + " GB reached - stopped launching. Raise it in Performance.");
+        string target;
+        lock (targetFor) targetFor.TryGetValue(a, out target);
+        var query = target ?? Program.ParseTarget(settings.PlaceId);
+        if (query == null)
+            return StopWith(Regex.IsMatch(settings.PlaceId, "share\\?code=", RegexOptions.IgnoreCase)
+                ? "roblox.com/share links aren't supported: open it in a browser and paste the address it turns into (with privateServerLinkCode)."
+                : "Game link box: paste a game link, its place ID, or a private server link.");
+        if (!GetLock(asked)) return StopWith("Nothing launched: a Roblox that was already open lets only one run. Close every Roblox window, then press Play again.");
+
+        Process started;
+        HashSet<int> before;
+        var hadWindow = new Dictionary<int, IntPtr>();
+        lock (updateLock) // waits out a Roblox update, and keeps one from starting under this launch
+        {
+            if (RobloxInstall.IsOpen("RobloxPlayerInstaller")) { SetStatus("Waiting for Roblox to finish updating..."); RobloxInstall.WaitForInstaller(TimeSpan.FromMinutes(3), null); }
+            if (settings.FpsCap > 0) FpsTweak.Apply(settings.FpsCap); // a Roblox update makes a new folder without it
+            SetStatus("Launching " + Title(a) + "  (" + launchQueue.Count + " more queued)...");
+            var uri = RobloxApi.BuildUri(RobloxApi.GetTicket(a.Cookie), query); // ticket after the waits, so it's fresh
+            RobloxInstall.CloseTrayCopies();
+            if (stop != stops) return null;
+            before = new HashSet<int>(RobloxInstall.Processes().Keys);
+            TopWindows(RobloxPids(), hadWindow);
+            started = StartClient(uri);
+        }
+
+        // The client Multi Alt starts can start another one and close, so follow everything this launch starts until one has a window.
+        // Looks 4 times a second: gives up after 60 s (a Roblox update doesn't count, 10 min in all), or 20 s after all of it closed.
+        var family = new HashSet<int>();
+        if (started != null) using (started) family.Add(started.Id);
+        int client = 0;
+        for (int total = 0, waited = 0, gone = 0; total < 2400 && waited < 240; total++)
+        {
+            Thread.Sleep(250);
+            var all = RobloxInstall.Processes();
+            Func<string, HashSet<int>> named = exe => new HashSet<int>(all.Where(p => string.Equals(p.Value.Item2, exe, StringComparison.OrdinalIgnoreCase)).Select(p => p.Key));
+            var roblox = named("RobloxPlayerBeta.exe");
+            var windows = new Dictionary<int, IntPtr>();
+            TopWindows(roblox, windows);
+            Program.Grow(family, all, before);
+            var alive = family.Where(p => all.ContainsKey(p) && (!roblox.Contains(p) || windows.ContainsKey(p) || !RobloxInstall.IsTray(p))).ToList();
+            lock (pidAccount) // its name goes on the client right away, so Home never shows it as unknown
+            {
+                int was = client;
+                var others = new HashSet<int>(pidAccount.Where(p => p.Value != a).Select(p => p.Key));
+                client = Program.PickClient(alive.Where(roblox.Contains).ToList(), windows.Keys.Where(p => !hadWindow.ContainsKey(p)).ToList(), others, was, alive.Count > 0);
+                if (was != client) pidAccount.Remove(was);
+                if (client != 0) pidAccount[client] = a;
+            }
+            if (windows.ContainsKey(client)) break;
+            if (alive.Count == 0 && stop != stops) return null; // you closed it with Kill all
+            gone = alive.Count > 0 ? 0 : gone + 1;
+            if (gone >= 80 && started != null) return "Roblox closed before its window opened.";
+            waited = named("RobloxPlayerInstaller.exe").Count > 0 ? 0 : waited + 1;
+        }
+        if (client == 0) return "no Roblox window opened within a minute.";
+        SaveRunning();
+        PollNow(); // so it's on Home right away
+        return null;
+    }
+
+    // Until Multi Alt has the lock, every new Roblox closes the one before it. A Roblox that was open first keeps the lock from
+    // Multi Alt: a hidden copy is closed quietly, one with a window only if you say so.
+    bool GetLock(bool asked)
+    {
+        Func<bool> claim = () => (bool)Invoke((Func<bool>)Program.ClaimLock);
+        if (claim()) return true;
+        RobloxInstall.CloseTrayCopies();
+        if (claim()) return true;
+        if (!asked || !(bool)Invoke((Func<bool>)(() => MessageBox.Show(this, "Roblox was already open before Multi Alt, and it lets only one Roblox run at a time.\n\n"
+                + "Close that Roblox and launch your accounts?\nAnything not saved in-game is lost.", "Multi Alt", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes))) return false;
+        HashSet<int> mine;
+        lock (pidAccount) mine = new HashSet<int>(pidAccount.Keys);
+        foreach (var pid in RobloxPids().Where(p => !mine.Contains(p)))
+            try { using (var p = Process.GetProcessById(pid)) { p.Kill(); p.WaitForExit(3000); } } catch { } // gone already
+        return claim();
     }
 
     // ---------------- Performance ----------------
@@ -2507,8 +2787,8 @@ Some places do not allow certain warranties or liability to be excluded or limit
         var rects = Tiler.Tile(windows.Count, Screen.AllScreens.Select(sc => sc.WorkingArea).ToArray());
         for (int i = 0; i < windows.Count; i++)
         {
-            ShowWindow(windows[i], 9); // un-maximise first or the move is ignored
-            SetWindowPos(windows[i], IntPtr.Zero, rects[i].X, rects[i].Y, rects[i].Width, rects[i].Height, 0x0004 /*NOZORDER*/);
+            ShowWindowAsync(windows[i], 9); // un-maximise first or the move is ignored
+            SetWindowPos(windows[i], IntPtr.Zero, rects[i].X, rects[i].Y, rects[i].Width, rects[i].Height, 0x0004 /*NOZORDER*/ | NoWait);
         }
         status.Text = "Tiled " + windows.Count + " window(s) across " + Screen.AllScreens.Length + " screen(s).";
     }
@@ -2517,8 +2797,50 @@ Some places do not allow certain warranties or liability to be excluded or limit
 static class Program
 {
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
-    static Mutex singleton, singletonOld;
     const long GB = 1L << 30;
+
+    // Each Roblox client claims "ROBLOX_singletonEvent" (older builds: ...Mutex) and quits when the next client starts.
+    // While Multi Alt has both names as mutexes, no client can claim them, so all of them run.
+    // UI thread only: Windows takes a mutex back when the thread that claimed it ends.
+    static Mutex singleton, singletonOld;
+    public static bool ClaimLock()
+    {
+        if (singleton == null) singleton = TakeName("ROBLOX_singletonEvent");
+        if (singletonOld == null) singletonOld = TakeName("ROBLOX_singletonMutex");
+        return singleton != null;
+    }
+
+    // Null while a Roblox client has the name.
+    public static Mutex TakeName(string name)
+    {
+        try
+        {
+            bool created;
+            var m = new Mutex(true, name, out created);
+            if (!created) try { m.WaitOne(0); } catch (AbandonedMutexException) { }
+            return m;
+        }
+        catch (WaitHandleCannotBeOpenedException) { return null; }
+        catch (UnauthorizedAccessException) { return null; } // held by a program running as admin
+    }
+
+    // Adds every program that a launch started, directly or through another one. before = what already ran: Windows reuses process IDs.
+    public static void Grow(HashSet<int> family, Dictionary<int, Tuple<int, string>> all, HashSet<int> before)
+    {
+        while (all.Count(p => !before.Contains(p.Key) && family.Contains(p.Value.Item1) && family.Add(p.Key)) > 0) { }
+    }
+
+    // Which Roblox client a launch belongs to. mine = clients it started, windows = clients that got a window since it began, others = windows
+    // of other accounts, last = the previous answer. Its own window wins. When nothing of the launch is left (a hidden Roblox or another
+    // launcher took over), it's the one new window. 0 = not known: a wrong name on a window is worse than none.
+    public static int PickClient(ICollection<int> mine, ICollection<int> windows, HashSet<int> others, int last, bool alive)
+    {
+        int own = mine.FirstOrDefault(windows.Contains);
+        if (own != 0) return own;
+        if (mine.Count > 0) return mine.Contains(last) ? last : mine.Last();
+        var free = windows.Where(w => !others.Contains(w)).ToList();
+        return !alive && free.Count == 1 ? free[0] : 0;
+    }
 
     public static Image Logo()
     {
@@ -2526,7 +2848,7 @@ static class Program
         return s == null ? null : Image.FromStream(s);
     }
 
-    public const string Version = "1.2.0";
+    public const string Version = "1.3.0";
 
     // Game link box -> PlaceLauncher query. "" -> "" (Roblox home), place ID or game link -> RequestGame,
     // link with privateServerLinkCode -> RequestPrivateGame, anything else -> null.
@@ -2664,14 +2986,6 @@ static class Program
         try { ShowSignal = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\MultiAlt_Show"); } catch { }
         try { using (var me = Process.GetCurrentProcess()) me.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { } // games come first
 
-        // Each Roblox client claims "ROBLOX_singletonEvent" (older builds: ...Mutex) and quits if another client has it.
-        // Owning both names first as mutexes means no client can claim them, so all of them run.
-        bool createdNew = false, createdOld;
-        try { singleton = new Mutex(true, "ROBLOX_singletonEvent", out createdNew); } catch (WaitHandleCannotBeOpenedException) { }
-        try { singletonOld = new Mutex(true, "ROBLOX_singletonMutex", out createdOld); } catch (WaitHandleCannotBeOpenedException) { }
-        if (!createdNew)
-            MessageBox.Show("Roblox (or another Multi Alt) is already open.\nClose all Roblox windows, then reopen Multi Alt, or only one Roblox can run.", "Multi Alt");
-
         // Write every crash to crash.log instead of vanishing silently.
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (s, e) => { LogCrash(e.Exception); MessageBox.Show("Multi Alt hit an error and kept running:\n" + e.Exception.Message + "\n\nDetails saved to " + CrashLog, "Multi Alt"); };
@@ -2693,6 +3007,9 @@ static class Program
             MessageBox.Show("Couldn't read saved accounts (" + ex.Message + ").\nNothing was changed. Data folder: " + Store.Dir, "Multi Alt");
             return 1;
         }
+        RobloxInstall.CloseTrayCopies(); // a hidden Roblox next to the clock would keep the lock
+        ClaimLock();                     // not possible yet when a Roblox window is open: tried again before each launch
+        Thread.CurrentThread.Priority = ThreadPriority.Highest; // = normal inside this below-normal program: its window stays quick on a busy PC
         Application.Run(new MainForm(accounts));
         GC.KeepAlive(singleton);
         GC.KeepAlive(singletonOld);
@@ -2790,6 +3107,32 @@ static class Program
               && RobloxInstall.VersionOf(RobloxInstall.CommandExe("\"C:\\R\\" + V + "\\RobloxPlayerInstaller.exe\" -uninstall"), "C:\\R") == V, "version folder");
         Check(TermsHash("a\r\nb") == TermsHash("a\nb") && TermsHash("a\nb") != TermsHash("a\nc") && TermsHash("x").Length == 64, "terms hash");
         Check(new AppSettings().AcceptedTerms == null && MainForm.AgreeToTerms(new AppSettings { AcceptedTerms = MainForm.TermsId }), "terms agreed once, not asked again");
+
+        // the lock: a client that has the name blocks it, and once Multi Alt has it no client can take it
+        var lockName = "MultiAlt_Test_" + Guid.NewGuid().ToString("N");
+        using (new EventWaitHandle(false, EventResetMode.AutoReset, lockName)) Check(TakeName(lockName) == null, "lock taken by Roblox");
+        using (var held = TakeName(lockName))
+        {
+            bool blocked = false;
+            try { using (new EventWaitHandle(false, EventResetMode.AutoReset, lockName)) { } } catch (WaitHandleCannotBeOpenedException) { blocked = true; }
+            Check(held != null && blocked, "lock held by Multi Alt");
+        }
+        Check(RobloxInstall.IsTrayCommand("\"C:\\R\\RobloxPlayerBeta.exe\" --launch-to-tray") && RobloxInstall.IsTrayCommand("RobloxPlayerBeta.exe \"--launch-to-tray\" -x")
+              && !RobloxInstall.IsTrayCommand("RobloxPlayerBeta.exe roblox-player:1+x--launch-to-tray") && !RobloxInstall.IsTrayCommand("RobloxPlayerBeta.exe --launch-to-tray2")
+              && !RobloxInstall.IsTrayCommand("") && !RobloxInstall.IsTrayCommand(null), "tray command");
+
+        // whose window is it: 10 = the program Multi Alt started, 11 and 12 = started by it, 50 = someone else's, 13 = older than the launch
+        Func<int, string, Tuple<int, string>> pr = (parent, exe) => Tuple.Create(parent, exe);
+        var all = new Dictionary<int, Tuple<int, string>> { { 12, pr(11, "RobloxPlayerBeta.exe") }, { 11, pr(10, "x.exe") }, { 13, pr(10, "RobloxPlayerBeta.exe") }, { 50, pr(4, "RobloxPlayerBeta.exe") } };
+        var family = new HashSet<int> { 10 };
+        Grow(family, all, new HashSet<int> { 13, 4 });
+        Check(family.SetEquals(new[] { 10, 11, 12 }), "launch family");
+        Func<int[], int[], int[], int, bool, int> pick = (mine, windows, others, last, alive) => PickClient(mine, windows, new HashSet<int>(others), last, alive);
+        Check(pick(new[] { 11, 12 }, new[] { 50, 12 }, new int[0], 11, true) == 12, "own window wins");
+        Check(pick(new[] { 11, 12 }, new[] { 50 }, new int[0], 11, true) == 11 && pick(new[] { 12 }, new int[0], new int[0], 11, true) == 12, "no window yet: keep, then follow");
+        Check(pick(new int[0], new[] { 50 }, new int[0], 0, true) == 0, "another window while ours still starts: not ours");
+        Check(pick(new int[0], new[] { 50, 51 }, new[] { 51 }, 0, false) == 50, "taken over: the one new window");
+        Check(pick(new int[0], new[] { 50, 51 }, new int[0], 0, false) == 0, "two new windows: no guess");
 
         Console.WriteLine("selftest ok");
         return 0;

@@ -21,6 +21,19 @@
 - **Kill all Roblox** in one click.
 - Roblox windows stay off your taskbar, and Multi Alt controls them from its Home tab.
 
+### New in v1.3
+
+- **Launch all opens every account.** Roblox now keeps a hidden copy of itself running in the background, which could stop Multi Alt from running more than one client, so each launch closed the one before it. Multi Alt now closes that hidden copy before launching.
+- **Home shows the right account** while clients are launching, instead of losing track of which one is which.
+- **No double launches:** the same account is never opened twice, even if it was launched twice or is in the list twice.
+- **Play and Open in browser use the account you clicked.** Clicking a card that was cut off at the bottom of the list could pick the account below it.
+- **No more flickering on the Accounts page.** The list is only redrawn when something changes.
+- **Open in browser** works right away when that account's window is already open, instead of getting stuck and failing.
+- **Failed launches** are tried once more, and Multi Alt tells you which accounts couldn't open.
+- **Other fixes:** an account you just closed can be launched again right away, an interrupted drag no longer moves an account on the next click, and Anti-AFK waits while you're holding a movement key.
+
+Thank you to **Ryu** for the help and all the testing on this version!
+
 ### New in v1.2
 
 - **No more blue update screen closing your alts.** Multi Alt now starts the current Roblox client straight from its install folder, so an old client never runs Roblox's updater while your alts are in game. If another launcher (Bloxstrap, Fishstrap...) handles Roblox links, launches go through it like before.
